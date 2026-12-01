@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>IoT Vertical Slice Dashboard</title>
+<title>Room Temperature Monitor</title>
 <style>
   :root { --bg:#0f172a; --card:#1e293b; --fg:#e2e8f0; --mute:#94a3b8; --ok:#22c55e; --bad:#ef4444; --t:#f97316; --p:#38bdf8; }
   * { box-sizing: border-box; }
@@ -13,6 +13,10 @@
   #status { padding:4px 12px; border-radius:999px; font-weight:600; font-size:13px; background:#475569; }
   #status.live { background:var(--ok); color:#052e16; }
   #status.stale { background:var(--bad); color:#450a0a; }
+  #alert { padding:4px 12px; border-radius:999px; font-weight:700; font-size:13px; background:var(--bad); color:#fff; margin-right:8px; }
+  #alert[hidden] { display:none; }
+  .card.hot { box-shadow:0 0 0 2px var(--bad) inset; }
+  .hotrow td { color:#fca5a5; }
   main { max-width:1100px; margin:0 auto; padding:18px; display:grid; gap:16px; }
   .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:16px; }
   .card { background:var(--card); border-radius:10px; padding:16px; }
@@ -31,13 +35,14 @@
 </head>
 <body>
 <header>
-  <h1>IoT Vertical Slice &mdash; BMP280 &rarr; ESP32 &rarr; Wi-Fi &rarr; Server</h1>
-  <span id="status">waiting for data&hellip;</span>
+  <h1>Room Temperature Monitor &mdash; BMP280 &rarr; ESP32 &rarr; Wi-Fi &rarr; Server</h1>
+  <span><span id="alert" hidden></span><span id="status">waiting for data&hellip;</span></span>
 </header>
 <main>
   <section class="tiles">
-    <div class="card"><div class="label">Temperature</div>
-      <div class="big" id="temp">--<small> &deg;C</small></div><div class="sub" id="tempf"></div></div>
+    <div class="card" id="tempcard"><div class="label">Temperature</div>
+      <div class="big" id="temp">--<small> &deg;C</small></div><div class="sub" id="tempf"></div>
+      <div class="sub" id="limit">alert threshold: --</div></div>
     <div class="card"><div class="label">Pressure</div>
       <div class="big" id="pres">--<small> hPa</small></div><div class="sub">&nbsp;</div></div>
     <div class="card"><div class="label">Last reading</div>
@@ -56,13 +61,20 @@
           <option value="60" selected>1 hour</option><option value="360">6 hours</option>
           <option value="1440">24 hours</option><option value="4320">3 days</option>
         </select></label></div>
-    <div class="sub">Temperature (&deg;C)</div><canvas id="ct"></canvas>
+    <div class="sub">Temperature (&deg;C) <span style="color:#ef4444">- - threshold</span></div><canvas id="ct"></canvas>
     <div class="sub" style="margin-top:10px">Pressure (hPa)</div><canvas id="cp"></canvas>
   </section>
 
   <section class="card">
+    <div class="label" style="margin-bottom:6px">Alerts in this window</div>
+    <div class="sub" id="alertsum">&nbsp;</div>
+    <table><thead><tr><th>Started</th><th>Ended</th><th>Duration</th><th>Peak &deg;C</th><th>Threshold &deg;C</th></tr></thead>
+    <tbody id="alerts"></tbody></table>
+  </section>
+
+  <section class="card">
     <div class="label" style="margin-bottom:6px">Recent readings</div>
-    <table><thead><tr><th>Time</th><th>Seq</th><th>Temp &deg;C</th><th>Pressure hPa</th><th>RSSI dBm</th></tr></thead>
+    <table><thead><tr><th>Time</th><th>Seq</th><th>Temp &deg;C</th><th>Pressure hPa</th><th>RSSI dBm</th><th>Alert</th></tr></thead>
     <tbody id="rows"></tbody></table>
   </section>
 </main>
@@ -94,12 +106,19 @@ async function pollLatest() {
       $('tempf').textContent = (r.temp_c * 9 / 5 + 32).toFixed(1) + ' °F';
       $('pres').innerHTML = r.pressure_hpa.toFixed(2) + '<small> hPa</small>';
       $('meta').textContent = r.device + ' · seq ' + r.seq + ' · ' + (r.rssi ?? '?') + ' dBm';
+      $('limit').textContent = r.threshold_c == null ? 'alert threshold: not reported' :
+        'alert threshold: ' + r.threshold_c.toFixed(1) + ' °C';
+      const hot = r.alert === true;
+      $('alert').hidden = !hot;
+      if (hot) $('alert').textContent = 'TOO HOT (≥ ' + r.threshold_c.toFixed(1) + ' °C)';
+      $('tempcard').classList.toggle('hot', hot);
     }
   } catch (e) { /* server briefly unreachable: badge goes stale on its own */ }
   setStatus();
 }
 
-function drawChart(canvas, pts, color, unit) {
+// limit (optional): [[t, threshold_c], ...] drawn as a dashed red line.
+function drawChart(canvas, pts, color, limit = []) {
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth, h = canvas.clientHeight;
   canvas.width = w * dpr; canvas.height = h * dpr;
@@ -108,7 +127,8 @@ function drawChart(canvas, pts, color, unit) {
   c.font = '11px system-ui'; c.fillStyle = '#94a3b8'; c.strokeStyle = '#334155';
   if (pts.length < 1) { c.fillText('no data in this window', L + 10, h / 2); return; }
   let t0 = pts[0][0], t1 = pts[pts.length - 1][0]; if (t1 - t0 < 1) t1 = t0 + 1;
-  let lo = Math.min(...pts.map(p => p[1])), hi = Math.max(...pts.map(p => p[1]));
+  const all = pts.concat(limit);
+  let lo = Math.min(...all.map(p => p[1])), hi = Math.max(...all.map(p => p[1]));
   if (hi - lo < 0.2) { const m = (hi + lo) / 2; lo = m - 0.1; hi = m + 0.1; }
   const pad = (hi - lo) * 0.1; lo -= pad; hi += pad;
   const X = t => L + (t - t0) / (t1 - t0) * (w - L - R);
@@ -123,6 +143,14 @@ function drawChart(canvas, pts, color, unit) {
   c.strokeStyle = color; c.lineWidth = 2; c.beginPath();
   pts.forEach((p, i) => i ? c.lineTo(X(p[0]), Y(p[1])) : c.moveTo(X(p[0]), Y(p[1])));
   c.stroke();
+  if (limit.length) {   // step line: the threshold holds until the next reading reports a new one
+    c.strokeStyle = '#ef4444'; c.lineWidth = 1.5; c.setLineDash([6, 4]); c.beginPath();
+    limit.forEach((p, i) => {
+      if (i) c.lineTo(X(p[0]), Y(limit[i - 1][1]));
+      i ? c.lineTo(X(p[0]), Y(p[1])) : c.moveTo(X(p[0]), Y(p[1]));
+    });
+    c.stroke(); c.setLineDash([]);
+  }
   c.fillStyle = color;
   if (pts.length < 200) pts.forEach(p => { c.beginPath(); c.arc(X(p[0]), Y(p[1]), 2.5, 0, 7); c.fill(); });
 }
@@ -132,11 +160,13 @@ async function pollHistory() {
     const j = await (await fetch('/api/readings?minutes=' + $('win').value)).json();
     const rs = j.readings;
     $('total').textContent = j.total;
-    drawChart($('ct'), rs.map(r => [r.t, r.temp_c]), '#f97316');
+    drawChart($('ct'), rs.map(r => [r.t, r.temp_c]), '#f97316',
+              rs.filter(r => r.threshold_c != null).map(r => [r.t, r.threshold_c]));
     drawChart($('cp'), rs.map(r => [r.t, r.pressure_hpa]), '#38bdf8');
     $('rows').innerHTML = rs.slice(-10).reverse().map(r =>
-      `<tr><td>${fmtTime(r.t)}</td><td>${r.seq}</td><td>${r.temp_c.toFixed(2)}</td>` +
-      `<td>${r.pressure_hpa.toFixed(2)}</td><td>${r.rssi ?? ''}</td></tr>`).join('');
+      `<tr${r.alert ? ' class="hotrow"' : ''}><td>${fmtTime(r.t)}</td><td>${r.seq}</td><td>${r.temp_c.toFixed(2)}</td>` +
+      `<td>${r.pressure_hpa.toFixed(2)}</td><td>${r.rssi ?? ''}</td><td>${r.alert ? 'HOT' : ''}</td></tr>`).join('');
+    drawAlerts(rs);
     // Gap detection: a seq that does not go up by exactly 1 (within one device boot) = lost message(s).
     let lost = 0;
     for (let i = 1; i < rs.length; i++) {
@@ -145,6 +175,30 @@ async function pollHistory() {
     }
     $('gaps').textContent = lost ? lost + ' message(s) missing in this window' : 'no missing sequence numbers';
   } catch (e) {}
+}
+
+// Alert log: each run of consecutive alert=true readings is one alert episode.
+function drawAlerts(rs) {
+  const eps = [];
+  let cur = null;
+  for (const r of rs) {
+    if (r.alert === true) {
+      if (!cur) cur = { start: r.t, end: null, peak: r.temp_c, th: r.threshold_c };
+      cur.peak = Math.max(cur.peak, r.temp_c);
+    } else if (cur && r.alert === false) {
+      cur.end = r.t; eps.push(cur); cur = null;
+    }
+  }
+  if (cur) eps.push(cur);   // still going
+  const dur = s => s < 90 ? Math.round(s) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h';
+  const total = eps.reduce((a, e) => a + ((e.end ?? rs[rs.length - 1].t) - e.start), 0);
+  $('alertsum').textContent = eps.length
+    ? eps.length + ' alert(s), ' + dur(total) + ' above the threshold in total'
+    : 'no alerts in this window';
+  $('alerts').innerHTML = eps.slice().reverse().map(e =>
+    `<tr><td>${fmtTime(e.start)}</td><td>${e.end ? fmtTime(e.end) : 'ongoing'}</td>` +
+    `<td>${dur((e.end ?? rs[rs.length - 1].t) - e.start)}</td><td>${e.peak.toFixed(2)}</td>` +
+    `<td>${e.th == null ? '' : e.th.toFixed(1)}</td></tr>`).join('');
 }
 
 $('win').onchange = pollHistory;

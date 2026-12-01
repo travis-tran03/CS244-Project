@@ -86,12 +86,15 @@ def init_db() -> None:
                temp_c        REAL    NOT NULL,
                pressure_hpa  REAL    NOT NULL,
                rssi          INTEGER,
-               boot_id       TEXT                -- random per device boot (replay protection)
+               boot_id       TEXT,               -- random per device boot (replay protection)
+               threshold_c   REAL,               -- user's alert threshold on the device
+               alert         INTEGER             -- 1 = device was at/above threshold (red LED + buzzer)
            )"""
     )
     cols = [r[1] for r in _db.execute("PRAGMA table_info(readings)")]
-    if "boot_id" not in cols:  # database created by an older version
-        _db.execute("ALTER TABLE readings ADD COLUMN boot_id TEXT")
+    for col, typ in (("boot_id", "TEXT"), ("threshold_c", "REAL"), ("alert", "INTEGER")):
+        if col not in cols:  # database created by an older version
+            _db.execute(f"ALTER TABLE readings ADD COLUMN {col} {typ}")
     _db.execute("CREATE INDEX IF NOT EXISTS idx_readings_boot ON readings(device, boot_id, seq)")
     _db.execute("CREATE INDEX IF NOT EXISTS idx_readings_time ON readings(received_at)")
     _db.commit()
@@ -121,6 +124,16 @@ def validate(doc: dict):
         out[field] = v
     if out["seq"] is None or out["seq"] < 0:
         return None, "seq required"
+    # Alert fields are optional so older firmware still works.
+    th = doc.get("threshold_c")
+    lo, hi = LIMITS["temp_c"]
+    if th is not None and (isinstance(th, bool) or not isinstance(th, (int, float)) or not (lo <= th <= hi)):
+        return None, f"threshold_c out of range [{lo}, {hi}]"
+    out["threshold_c"] = None if th is None else float(th)
+    alert = doc.get("alert")
+    if alert is not None and not isinstance(alert, bool):
+        return None, "alert must be true or false"
+    out["alert"] = None if alert is None else int(alert)
     return out, None
 
 
@@ -128,10 +141,11 @@ def row_to_dict(r) -> dict:
     return {
         "id": r[0], "t": r[1], "device": r[2], "seq": r[3], "uptime_s": r[4],
         "temp_c": r[5], "pressure_hpa": r[6], "rssi": r[7],
+        "threshold_c": r[8], "alert": None if r[9] is None else bool(r[9]),
     }
 
 
-COLS = "id, received_at, device, seq, uptime_s, temp_c, pressure_hpa, rssi"
+COLS = "id, received_at, device, seq, uptime_s, temp_c, pressure_hpa, rssi, threshold_c, alert"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -237,13 +251,22 @@ class Handler(BaseHTTPRequestHandler):
             if top is not None and clean["seq"] <= top:
                 sys.stderr.write("  REJECTED: replayed or out-of-order seq\n")
                 return self._json(409, {"error": "replay"})
+            prev = _db.execute("SELECT alert FROM readings WHERE device = ? ORDER BY id DESC LIMIT 1",
+                               (clean["device"],)).fetchone()
             _db.execute(
-                "INSERT INTO readings (received_at, device, seq, uptime_s, temp_c, pressure_hpa, rssi, boot_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO readings (received_at, device, seq, uptime_s, temp_c, pressure_hpa, rssi, boot_id, "
+                "threshold_c, alert) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (time.time(), clean["device"], clean["seq"], clean["uptime_s"],
-                 clean["temp_c"], clean["pressure_hpa"], clean["rssi"], clean["boot_id"]),
+                 clean["temp_c"], clean["pressure_hpa"], clean["rssi"], clean["boot_id"],
+                 clean["threshold_c"], clean["alert"]),
             )
             _db.commit()
+        was_alert = bool(prev and prev[0])
+        if clean["alert"] == 1 and not was_alert:
+            sys.stderr.write(f"  ALERT START {clean['device']}: {clean['temp_c']:.2f}C >= "
+                             f"threshold {clean['threshold_c']}C\n")
+        elif clean["alert"] == 0 and was_alert:
+            sys.stderr.write(f"  ALERT CLEARED {clean['device']}: {clean['temp_c']:.2f}C\n")
         sys.stderr.write(
             f"  STORED {clean['device']} seq={clean['seq']} "
             f"T={clean['temp_c']:.2f}C P={clean['pressure_hpa']:.2f}hPa\n"

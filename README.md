@@ -1,6 +1,6 @@
-# CS 244P IoT Project: Vertical Slice
+# CS 244P IoT Project: Wi-Fi Room Temperature Monitor with Threshold Alerts
 
-One real sensor value travels the whole path and shows up on a dashboard:
+One real sensor value travels the whole path and shows up on a dashboard, and the device warns the room when it gets too hot:
 
 ```
 BMP280 --I2C--> ESP32 --Wi-Fi, HTTP POST (HMAC-signed)--> Python server (SQLite) --> web dashboard
@@ -8,9 +8,9 @@ BMP280 --I2C--> ESP32 --Wi-Fi, HTTP POST (HMAC-signed)--> Python server (SQLite)
 
 | Piece | Where | What it does |
 |---|---|---|
-| Firmware | `firmware/` | Reads BMP280 temperature (C) and pressure (hPa) every 5 s, signs and POSTs it. LEDs and OLED show status. Reconnects Wi-Fi on its own. |
+| Firmware | `firmware/` | Reads BMP280 temperature (C) and pressure (hPa) every 5 s. At/above the user's threshold: red LED + buzzer (works offline). Signs and POSTs each reading. OLED shows values, threshold and status. Reconnects Wi-Fi on its own. |
 | Server | `server/server.py` | Verifies the signature, range-checks, stores in SQLite, serves the API and dashboard. Standard library only. |
-| Dashboard | `server/static/index.html` | Live value with LIVE/STALE badge, history charts (5 min to 3 days), recent table, missing-message counter. |
+| Dashboard | `server/static/index.html` | Live value with LIVE/STALE badge and TOO HOT badge, history charts with the threshold line (5 min to 3 days), alert log (when, how long, peak), recent table, missing-message counter. |
 | Simulator | `tools/fake_device.py` | Software stand-in for the ESP32, for testing only. **Do not use it for the check.** |
 
 ## Setup (once)
@@ -56,7 +56,18 @@ Then set `SERVER_URL` to `https://192.168.1.50:8000/api/readings` and paste `cer
 4. Make the value change physically: cup your hand around the BMP280 or breathe on it. Temperature visibly rises on the dashboard within a few seconds and shows up in the history chart. This shows the number is real and not canned.
 5. Be ready to point at each hop: sensor wiring (D21/D22), `postReading()` in `firmware/src/main.cpp`, the server log line `STORED ...`, and the SQLite row.
 
-Board indicators: green LED = last POST accepted, red = problem (Wi-Fi, sensor or POST), yellow = sending.
+Board indicators: **red LED + buzzer = too hot** (at/above the threshold), yellow = problem (Wi-Fi, sensor or POST), green = last POST accepted.
+
+## Threshold alert
+
+- When a reading is at or above the threshold, the red LED turns on, the buzzer beeps once a second, the OLED top bar turns white with `TOO HOT`, and the reading is sent with `"alert":true`. The dashboard shows a red **TOO HOT** badge and logs the episode.
+- It clears when the temperature drops below threshold − 0.5 °C (hysteresis, so it does not flicker on and off at the edge).
+- The local alert runs before any network work, so it still works with Wi-Fi or the server down.
+- **Button 1 (D32)** mutes the buzzer for the current alert. The red LED stays on until the room cools down. The next alert beeps again.
+- **Set the threshold** in the Serial Monitor (115200): `THRESH 27.5`. It is saved in NVS and survives reboots and re-uploads. Default 28.0 °C, allowed 0 to 60 °C.
+- Other console commands: `HELP`, `STATUS`, `THRESH` (show), `MUTE`. Bad input gets an `ERR` line.
+
+**Alert test (from the proposal):** type `THRESH 15` (below room temperature). Within one reading (5 s) the red LED lights, the buzzer beeps, and the dashboard shows TOO HOT. Press button 1: the beeping stops, the LED stays. Type `THRESH 28` to clear it. Without hardware: `python tools/fake_device.py --threshold 23 --count 40 --interval 1`.
 
 ## Troubleshooting
 
@@ -69,6 +80,8 @@ Board indicators: green LED = last POST accepted, red = problem (Wi-Fi, sensor o
 | `POST ... -> -2` | `https://` URL but no `SERVER_CA_CERT` in `secrets.h`. |
 | Firmware prints `FATAL: SHARED_KEY ...` | You left the placeholder key in `secrets.h`. |
 | `POST ... -> 422` | Reading outside physical range, so likely a bad sensor. |
+| Buzzer silent during an alert | Muted with button 1 / `MUTE` (OLED shows `HOT/mute`), or check the buzzer wiring on D27 and GND. |
+| Alert never clears | Temperature must drop below threshold − 0.5 °C. Check `STATUS`. |
 | Dashboard shows STALE | No reading for over 30 s. Check the board and server log. |
 | Pressure far from ~1000 hPa | Fine at altitude; a clone may differ slightly. Values outside 300 to 1100 hPa are rejected. |
 
@@ -90,7 +103,7 @@ Mapped to the course checklist:
 |---|---|---|
 | Default credentials | **Mitigated.** No shared defaults: the key and dashboard password are per-deployment. The server refuses to start with a key under 16 chars, a known placeholder, or no dashboard password; the firmware halts on a placeholder/short `SHARED_KEY`. | `get_key()`, `check_dashboard_auth_config()` in `server.py`; `setup()` in `main.cpp` |
 | Plaintext traffic | **Mitigated when TLS is enabled** (TLS 1.2+, firmware pins the server cert, no `setInsecure()`). Plain HTTP still works for bring-up and the server prints a warning. | `main()` in `server.py`; `postReading()` in `main.cpp` |
-| Unauthenticated commands | **Mitigated.** The only write path is HMAC-signed `POST /api/readings`. Replays are rejected (per-boot `boot_id` plus strictly increasing `seq`, HTTP 409). Reads need Basic auth. No endpoint sends commands to the device, and the device opens no listening port. | `do_POST`, `_dash_authorized` in `server.py` |
+| Unauthenticated commands | **Mitigated over the network; console is physical-access only.** The threshold can only be changed over the USB Serial console (`THRESH`), not over the network. The only network write path is HMAC-signed `POST /api/readings`. Replays are rejected (per-boot `boot_id` plus strictly increasing `seq`, HTTP 409). Reads need Basic auth. No endpoint sends commands to the device, and the device opens no listening port. | `do_POST`, `_dash_authorized` in `server.py` |
 | Physical access | **Partly addressed, documented.** The HMAC key is in flash and the UART/JTAG is open, so someone holding the board can extract the key. Not enabled: ESP32 flash encryption and secure boot (they would stop key extraction by flash dump). Planned: ATECC608A (Lab 6) so the key never leaves the chip. Blast radius is limited to forging readings for this deployment. | roadmap |
 | Unsigned updates | **N/A today:** there is no OTA or remote update path; firmware changes need a USB flash. If OTA is added it must verify a signature (secure boot v2) before applying. Library versions are pinned with `^` ranges in `platformio.ini`. | `platformio.ini` |
 
@@ -106,4 +119,5 @@ Known gaps (documented honestly):
 - Replay protection is ordering-based, not time-based: a message can be delayed or dropped by an on-path attacker, but not re-sent. The server database is the replay state (deleting it re-opens a replay window for old boots).
 - No rate limiting or lockout on failed auth attempts.
 - The HMAC key is a symmetric key stored in flash (see Physical access above).
-- Not yet done: persistent buffering while the server is down, the 72-hour reliability run, and logging gaps to explain them. The `seq` counter and dashboard "missing messages" figure are the first step.
+- Not yet done: email/push alert to the user (the dashboard shows alerts, but nothing notifies a phone), persistent buffering while the server is down, a watchdog timer, the 72-hour reliability run, and logging gaps to explain them. The `seq` counter and dashboard "missing messages" figure are the first step.
+- The USB Serial console has no authentication: anyone with the board and a cable can change the threshold.
