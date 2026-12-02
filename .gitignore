@@ -11,3 +11,6 @@ firmware/include/secrets.h
 __pycache__/
 *.db
 *.db-journal
+
+# Simulator output
+tools/firmware_sim/out/

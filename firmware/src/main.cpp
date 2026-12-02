@@ -2,15 +2,18 @@
 //
 // Every SAMPLE_PERIOD_MS the board reads the BMP280 (temperature in C, pressure in hPa) and checks the
 // temperature against the user's threshold. Above it, the red LED lights and the buzzer beeps, with no
-// network needed. Then it signs a small JSON message with HMAC-SHA256 and POSTs it to the server.
-// Nothing blocks for long: Wi-Fi reconnects in the background and a failed POST just means the next
-// one tries again.
+// network needed. The reading becomes a small JSON message, signed by the ATECC608A (ECDSA P-256; the
+// private key never leaves the chip) and POSTed to the server. If it cannot be delivered it is saved
+// in flash and sent later, oldest first. A watchdog reboots the board if the loop ever hangs.
 //
 // Indicators (Lab 1 pin map):  red LED + buzzer = temperature at/above threshold (TOO HOT),
-//                              yellow LED = Wi-Fi/sensor/POST problem,  green LED = last POST accepted,
+//                              yellow LED = Wi-Fi/sensor/chip/POST problem or readings still waiting,
+//                              green LED = server is up to date,
 //                              OLED = live values, threshold and status.
 // Button 1 (D32) mutes the buzzer for the current alert; the red LED stays on until the room cools.
-// Serial console at 115200: HELP, STATUS, THRESH [C], MUTE. The threshold is saved in NVS.
+// Serial console at 115200: HELP, STATUS, THRESH [C], MUTE, PUBKEY. The threshold is saved in NVS.
+//
+// The ATECC608A is only read from and asked to sign. Never add calls that configure or lock it.
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -20,11 +23,14 @@
 #include <WiFiClientSecure.h>
 #include <Preferences.h>
 #include <esp_system.h>
+#include <esp_task_wdt.h>
 #include <time.h>
 #include <mbedtls/md.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <Adafruit_BMP280.h>
+#include <SparkFun_ATECCX08a_Arduino_Library.h>
+#include "flash_queue.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -43,12 +49,17 @@ const int LED_RED = 2, LED_YELLOW = 4, LED_GREEN = 15;
 const int BUTTON_1 = 32;                              // to GND, INPUT_PULLUP: LOW when pressed
 const int BUZZER = 27;                                // passive piezo: tone()/noTone()
 const int OLED_CS = 5, OLED_DC = 16, OLED_RST = 17;  // SCK 18, MOSI 23
-const int I2C_SDA = 21, I2C_SCL = 22;
+const int I2C_SDA = 21, I2C_SCL = 22;               // BMP280 0x76, ATECC608A 0x60, 100 kHz
+const uint8_t ATECC_ADDR = 0x60;
 
 // ---- Timing --------------------------------------------------------------------------------
 const uint32_t SAMPLE_PERIOD_MS = 5000;
-const uint32_t WIFI_RETRY_MS    = 10000;
 const uint16_t HTTP_TIMEOUT_MS  = 3000;
+const uint32_t WIFI_RETRY_MIN_MS = 10000, WIFI_RETRY_MAX_MS = 60000;   // doubles after each failed try
+const uint32_t SEND_RETRY_MIN_MS = 5000,  SEND_RETRY_MAX_MS = 60000;   // same, for failed uploads
+const uint32_t CHIP_RETRY_MS     = 10000;
+const uint32_t WATCHDOG_S        = 30;
+const time_t   CLOCK_VALID_AFTER = 1700000000;   // earlier than this: NTP has not set the clock
 
 // ---- Threshold alert -----------------------------------------------------------------------
 const float DEFAULT_THRESHOLD_C = 28.0f;   // used until the user sets one with THRESH
@@ -63,11 +74,19 @@ const char *NVS_NAMESPACE = "roommon";
 Adafruit_SSD1306 oled(128, 64, &SPI, OLED_DC, OLED_RST, OLED_CS);
 Adafruit_BMP280 bmp(&Wire);
 Preferences prefs;
+ATECCX08A atecc;
+FlashQueue backlog;
 
 bool oledOk = false, bmpOk = false;
 char bootId[9];                   // random per boot; signed into every message (replay protection)
 uint32_t seq = 0;                 // message counter; the dashboard uses it to spot lost messages
 uint32_t lastSample = 0, lastWifiTry = 0;
+bool chipOk = false, queueOk = false;
+char pubKeyHex[129] = "";         // public half of the ATECC608A slot 0 key
+uint32_t lastChipTry = 0;
+uint32_t sendBackoff = 0, lastSendFail = 0;          // sendBackoff 0 = no failure outstanding
+uint32_t wifiBackoff = WIFI_RETRY_MIN_MS, wifiDownAt = 0, wifiConnects = 0;
+bool wifiUp = false;
 bool lastPostOk = false;
 int  lastHttp = 0;
 float lastTemp = NAN, lastPres = NAN;
@@ -85,20 +104,55 @@ size_t lineLen = 0;
 bool lineOverflow = false;
 
 // ---- Helpers -------------------------------------------------------------------------------
-// HMAC-SHA256(SHARED_KEY, msg) as 64 lowercase hex chars (+ NUL) in out.
-void hmacHex(const char *msg, size_t len, char out[65]) {
-  uint8_t mac[32];
-  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-  mbedtls_md_hmac(info, (const uint8_t *)SHARED_KEY, strlen(SHARED_KEY), (const uint8_t *)msg, len, mac);
-  for (int i = 0; i < 32; i++) sprintf(out + 2 * i, "%02x", mac[i]);
-  out[64] = 0;
+void toHex(const uint8_t *in, size_t n, char *out) {      // out needs 2n+1 chars
+  for (size_t i = 0; i < n; i++) sprintf(out + 2 * i, "%02x", in[i]);
+  out[2 * n] = 0;
 }
 
-// Red = too hot, yellow = something is wrong (sensor, Wi-Fi or POST), green = last POST accepted.
+// Red = too hot, yellow = something is wrong or readings are waiting, green = server is up to date.
 void updateLeds() {
+  bool good = bmpOk && chipOk && lastPostOk && backlog.count() == 0;
   digitalWrite(LED_RED, alertOn);
-  digitalWrite(LED_YELLOW, !bmpOk || !lastPostOk);
-  digitalWrite(LED_GREEN, bmpOk && lastPostOk);
+  digitalWrite(LED_YELLOW, !good);
+  digitalWrite(LED_GREEN, good);
+}
+
+// ---- Secure element ------------------------------------------------------------------------
+// Read-only use, as in Lab 6: check that staff provisioned the chip and read its public key.
+// A chip that is missing or not provisioned is reported, never "fixed".
+bool initSecureElement() {
+  if (!atecc.begin(ATECC_ADDR, Wire, Serial)) {
+    Serial.println("ATECC608A: not found at 0x60 (check the Qwiic cable)");
+    return false;
+  }
+  // readConfigZone() can return true after a failed read, so check the data is real: every ATECC
+  // serial number is 01 23 ... EE.
+  if (!atecc.readConfigZone(false) || atecc.serialNumber[0] != 0x01 || atecc.serialNumber[1] != 0x23 ||
+      atecc.serialNumber[8] != 0xEE) {
+    Serial.println("ATECC608A: config zone could not be read (check the cable)");
+    return false;
+  }
+  if (!atecc.configLockStatus || !atecc.dataOTPLockStatus) {
+    Serial.println("ATECC608A: NOT PROVISIONED - ask a TA (do not lock it yourself)");
+    return false;
+  }
+  if (!atecc.generatePublicKey(0, false)) {     // computes the public key; creates nothing
+    Serial.println("ATECC608A: did not return the slot 0 public key");
+    return false;
+  }
+  toHex(atecc.publicKey64Bytes, 64, pubKeyHex);
+  Serial.println("ATECC608A: ready. Device public key (IOT_DEVICE_PUBKEY on the server):");
+  Serial.println(pubKeyHex);
+  return true;
+}
+
+// ECDSA P-256 over SHA-256 of exactly the bytes sent. sigHex = r||s as 128 hex chars.
+bool signMessage(const char *msg, size_t len, char sigHex[129]) {
+  uint8_t digest[32];
+  if (mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const uint8_t *)msg, len, digest) != 0) return false;
+  if (!atecc.createSignature(digest, 0)) return false;
+  toHex(atecc.signature, 64, sigHex);
+  return true;
 }
 
 void draw() {
@@ -122,8 +176,9 @@ void draw() {
   if (isnan(lastPres)) oled.print("-- hPa"); else oled.printf("%.1f hPa", lastPres);
   oled.setTextSize(1);
   oled.setCursor(0, 56);
-  oled.printf("WiFi:%s POST:%s #%lu", WiFi.status() == WL_CONNECTED ? "ok" : "--",
-              lastPostOk ? "ok" : (lastHttp ? String(lastHttp).c_str() : "--"), (unsigned long)seq);
+  oled.printf("W:%s P:%s Q:%lu", WiFi.status() == WL_CONNECTED ? "ok" : "--",
+              !chipOk ? "noKey" : lastPostOk ? "ok" : (lastHttp ? String(lastHttp).c_str() : "--"),
+              (unsigned long)backlog.count());
   oled.display();
 }
 
@@ -174,10 +229,11 @@ void handleButton() {
 
 // ---- Serial console ------------------------------------------------------------------------
 void printStatus() {
-  Serial.printf("OK temp=%s C  threshold=%.1f C  alert=%s%s  wifi=%s  last_post=%d  seq=%lu\n",
+  Serial.printf("OK temp=%s C  threshold=%.1f C  alert=%s%s  wifi=%s  last_post=%d  seq=%lu  buffered=%lu  chip=%s\n",
                 isnan(lastTemp) ? "--" : String(lastTemp, 2).c_str(), thresholdC,
                 alertOn ? "ON" : "off", (alertOn && muted) ? " (muted)" : "",
-                WiFi.status() == WL_CONNECTED ? "connected" : "down", lastHttp, (unsigned long)seq);
+                WiFi.status() == WL_CONNECTED ? "connected" : "down", lastHttp, (unsigned long)seq,
+                (unsigned long)backlog.count(), chipOk ? "ok" : "NOT READY");
 }
 
 void runCommand(char *line) {
@@ -191,9 +247,12 @@ void runCommand(char *line) {
     Serial.println("  STATUS        temperature, threshold, alert, Wi-Fi");
     Serial.printf ("  THRESH        show the alert threshold\n");
     Serial.printf ("  THRESH <C>    set it (%.0f to %.0f C), saved across reboots\n", THRESHOLD_MIN_C, THRESHOLD_MAX_C);
+    Serial.println("  PUBKEY        show the ATECC608A public key for the server");
     Serial.println("  MUTE          silence the buzzer for the current alert (same as button 1)");
   } else if (!strcasecmp(cmd, "STATUS") && !arg) {
     printStatus();
+  } else if (!strcasecmp(cmd, "PUBKEY") && !arg) {
+    if (chipOk) Serial.printf("OK %s\n", pubKeyHex); else Serial.println("ERR ATECC608A not ready");
   } else if (!strcasecmp(cmd, "MUTE") && !arg) {
     if (!alertOn) { Serial.println("OK no alert to mute"); return; }
     muteAlert("MUTE command");
@@ -235,13 +294,33 @@ void handleSerial() {
 }
 
 // ---- Network -------------------------------------------------------------------------------
-// Non-blocking Wi-Fi supervision: if the link is down, restart the connection every WIFI_RETRY_MS.
+// Non-blocking Wi-Fi supervision. While the link is down, retry with a growing wait, and log every
+// loss and reconnect so that gaps in the data can be explained.
 void superviseWifi() {
-  if (WiFi.status() == WL_CONNECTED) return;
   uint32_t now = millis();
-  if (now - lastWifiTry < WIFI_RETRY_MS && lastWifiTry != 0) return;
-  lastWifiTry = now;
-  Serial.println("WiFi: (re)connecting...");
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!wifiUp) {
+      wifiUp = true;
+      wifiBackoff = WIFI_RETRY_MIN_MS;
+      sendBackoff = 0;                          // link is back: try the waiting readings right away
+      Serial.printf("WiFi: connected (#%lu) after %lu s\n", (unsigned long)++wifiConnects,
+                    (unsigned long)((now - wifiDownAt) / 1000));
+    }
+    return;
+  }
+  if (wifiUp) {
+    wifiUp = false;
+    wifiDownAt = now;
+    lastWifiTry = now ? now : 1;                // give auto-reconnect one wait period first
+    Serial.printf("WiFi: lost at uptime %lu s\n", (unsigned long)(now / 1000));
+    return;
+  }
+  if (lastWifiTry != 0) {
+    if (now - lastWifiTry < wifiBackoff) return;
+    wifiBackoff = min(wifiBackoff * 2, WIFI_RETRY_MAX_MS);
+  }
+  lastWifiTry = now ? now : 1;
+  Serial.printf("WiFi: (re)connecting, next try in %lu s\n", (unsigned long)(wifiBackoff / 1000));
   WiFi.disconnect();
   WiFi.begin(WIFI_SSID, WIFI_PASS);
 }
@@ -263,18 +342,8 @@ bool initBmp() {
   return false;
 }
 
-// Build, sign and POST one message. Returns true when the server answered 200.
-bool postReading(float tempC, float presHpa) {
-  char body[300];
-  int n = snprintf(body, sizeof(body),
-                   "{\"device\":\"%s\",\"boot_id\":\"%s\",\"seq\":%lu,\"uptime_s\":%lu,\"temp_c\":%.2f,"
-                   "\"pressure_hpa\":%.2f,\"rssi\":%d,\"threshold_c\":%.1f,\"alert\":%s}",
-                   DEVICE_ID, bootId, (unsigned long)seq, (unsigned long)(millis() / 1000), tempC, presHpa,
-                   WiFi.RSSI(), thresholdC, alertOn ? "true" : "false");
-  if (n <= 0 || n >= (int)sizeof(body)) { Serial.println("POST: message too long"); lastHttp = -3; return false; }
-  char sig[65];
-  hmacHex(body, n, sig);
-
+// POSTs one signed message. Returns the HTTP status, or a negative number if it never got there.
+int sendMessage(const char *sig, const char *body) {
   HTTPClient http;
   WiFiClientSecure tls;
   http.setConnectTimeout(HTTP_TIMEOUT_MS);
@@ -283,21 +352,111 @@ bool postReading(float tempC, float presHpa) {
   if (strncmp(SERVER_URL, "https://", 8) == 0) {
     if (SERVER_CA_CERT == nullptr) {
       Serial.println("TLS: https URL but no SERVER_CA_CERT pinned; refusing to send");
-      lastHttp = -2; return false;
+      return -2;
     }
     tls.setCACert(SERVER_CA_CERT);          // verifies chain, hostname/IP and validity dates (needs NTP time)
     ok = http.begin(tls, SERVER_URL);
   } else {
     ok = http.begin(SERVER_URL);            // plain HTTP: signed but readable on the network
   }
-  if (!ok) { lastHttp = -1; return false; }
+  if (!ok) return -1;
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Signature", sig);
-  lastHttp = http.POST((uint8_t *)body, n);   // negative = transport error, else HTTP status
+  int code = http.POST((uint8_t *)body, strlen(body));
   http.end();
-  Serial.printf("POST seq=%lu T=%.2fC P=%.2fhPa alert=%d -> %d\n", (unsigned long)seq, tempC, presHpa,
-                alertOn, lastHttp);
-  return lastHttp == 200;
+  return code;
+}
+
+bool delivered(int code) { return code == 200 || code == 409; }                  // 409: server already has it
+bool refused(int code) { return code == 400 || code == 413 || code == 422; }     // will never be accepted
+
+void noteSendResult(int code) {
+  lastHttp = code;
+  lastPostOk = delivered(code);
+  if (delivered(code) || refused(code)) { sendBackoff = 0; return; }
+  sendBackoff = sendBackoff ? min(sendBackoff * 2, SEND_RETRY_MAX_MS) : SEND_RETRY_MIN_MS;
+  lastSendFail = millis();
+}
+
+void saveForLater(const char *sig, const char *body) {
+  char record[520];
+  snprintf(record, sizeof record, "%s\t%s", sig, body);
+  uint32_t dropped = 0;
+  if (!queueOk || !backlog.push(record, &dropped)) {
+    Serial.println("BUFFER: could not save the reading, it is lost");
+    return;
+  }
+  if (dropped) Serial.printf("BUFFER: full, discarded the %lu oldest readings\n", (unsigned long)dropped);
+  Serial.printf("BUFFER: seq=%lu saved, %lu waiting\n", (unsigned long)seq, (unsigned long)backlog.count());
+}
+
+// Builds and signs the message for one reading, then sends it, or queues it behind older ones.
+void publishReading(float tempC, float presHpa) {
+  char ts[24] = "null";
+  time_t t = time(nullptr);
+  if (t > CLOCK_VALID_AFTER) {
+    struct tm utc;
+    gmtime_r(&t, &utc);
+    strftime(ts, sizeof ts, "\"%Y-%m-%dT%H:%M:%SZ\"", &utc);
+  }
+  char rssi[8] = "null";
+  if (WiFi.status() == WL_CONNECTED) snprintf(rssi, sizeof rssi, "%d", (int)WiFi.RSSI());
+  char body[384];
+  int n = snprintf(body, sizeof(body),
+                   "{\"device_id\":\"%s\",\"boot_id\":\"%s\",\"seq\":%lu,\"ts\":%s,\"uptime_s\":%lu,"
+                   "\"temp_c\":%.2f,\"pressure_hpa\":%.2f,\"rssi_dbm\":%s,\"buffered\":%lu,"
+                   "\"threshold_c\":%.1f,\"alert\":%s}",
+                   DEVICE_ID, bootId, (unsigned long)seq, ts, (unsigned long)(millis() / 1000), tempC, presHpa,
+                   rssi, (unsigned long)backlog.count(),
+                   thresholdC, alertOn ? "true" : "false");
+  if (n <= 0 || n >= (int)sizeof(body)) { Serial.println("MSG: too long, skipped"); lastPostOk = false; return; }
+  char sig[129];
+  if (!chipOk || !signMessage(body, n, sig)) {
+    // The server rejects unsigned readings, so there is nothing useful to send or store.
+    Serial.printf("SIGN: seq=%lu not signed (ATECC608A not ready), reading lost\n", (unsigned long)seq);
+    chipOk = false; lastPostOk = false; lastHttp = 0;
+    return;
+  }
+  if (backlog.count() == 0 && WiFi.status() == WL_CONNECTED) {     // nothing older waiting: send now
+    int code = sendMessage(sig, body);
+    noteSendResult(code);
+    Serial.printf("POST seq=%lu T=%.2fC P=%.2fhPa alert=%d -> %d\n", (unsigned long)seq, tempC, presHpa,
+                  alertOn, code);
+    if (delivered(code) || refused(code)) return;
+  } else {
+    lastPostOk = false;
+  }
+  saveForLater(sig, body);
+}
+
+// Sends at most one waiting reading per call (oldest first), so the button and buzzer stay responsive.
+void drainBacklog() {
+  if (!backlog.count() || WiFi.status() != WL_CONNECTED) return;
+  if (sendBackoff && millis() - lastSendFail < sendBackoff) return;
+  char record[520];
+  if (!backlog.peek(record, sizeof record)) return;
+  size_t len = strlen(record);
+  char *tab = strchr(record, '\t');
+  if (!tab || tab - record != 128 || record[len - 1] != '}') {
+    Serial.println("BUFFER: discarded a damaged record");
+    backlog.pop();
+    return;
+  }
+  *tab = 0;
+  int code = sendMessage(record, tab + 1);
+  noteSendResult(code);
+  if (!delivered(code) && !refused(code)) {
+    Serial.printf("BUFFER: send failed (%d), %lu waiting, retry in %lu s\n", code,
+                  (unsigned long)backlog.count(), (unsigned long)(sendBackoff / 1000));
+    return;
+  }
+  if (refused(code)) Serial.printf("BUFFER: server refused a record (%d), discarded\n", code);
+  backlog.pop();
+  if (!backlog.count()) {
+    Serial.println("BUFFER: all waiting readings delivered");
+    updateLeds();
+    draw();
+  }
 }
 
 // ---- Arduino -------------------------------------------------------------------------------
@@ -310,13 +469,15 @@ void setup() {
   pinMode(BUTTON_1, INPUT_PULLUP);
   digitalWrite(LED_YELLOW, HIGH);           // "not working yet" until the first good POST
 
-  // Refuse to run with the example/placeholder credentials.
-  if (strncmp(SHARED_KEY, "change-me", 9) == 0 || strlen(SHARED_KEY) < 16) {
-    Serial.println("FATAL: SHARED_KEY is a placeholder or shorter than 16 chars. Edit secrets.h.");
-    while (true) delay(1000);
-  }
   snprintf(bootId, sizeof(bootId), "%08lx", (unsigned long)esp_random());  // hardware RNG
   configTime(0, 0, "pool.ntp.org", "time.nist.gov");  // wall clock, needed for TLS cert validity
+
+  Serial.printf("Reset reason: %d (1 power-on, 3 software, 4 crash, 5-7 watchdog, 9 brownout)\n",
+                (int)esp_reset_reason());
+  queueOk = backlog.begin();
+  if (!queueOk) Serial.println("BUFFER: flash filesystem failed, offline readings will be lost");
+  else Serial.printf("BUFFER: %lu readings waiting from before (capacity %lu)\n",
+                     (unsigned long)backlog.count(), (unsigned long)FlashQueue::CAPACITY);
 
   prefs.begin(NVS_NAMESPACE, false);
   float saved = prefs.getFloat("thresh_c", DEFAULT_THRESHOLD_C);
@@ -329,25 +490,36 @@ void setup() {
 
   Wire.begin(I2C_SDA, I2C_SCL);
   bmpOk = initBmp();
+  chipOk = initSecureElement();
+  lastChipTry = millis();
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   superviseWifi();
   draw();
+
+  esp_task_wdt_init(WATCHDOG_S, true);      // true: reboot on timeout
+  esp_task_wdt_add(NULL);                   // watch this (the loop) task
 }
 
 void loop() {
+  esp_task_wdt_reset();
   // These run on every pass so the console, button and beep pattern stay responsive between readings.
   handleSerial();
   handleButton();
   driveBuzzer();
   superviseWifi();
+  drainBacklog();
 
   uint32_t now = millis();
   if (now - lastSample < SAMPLE_PERIOD_MS && lastSample != 0) return;
   lastSample = now;
 
   if (!bmpOk) bmpOk = initBmp();             // sensor may have been loose at boot: keep trying
+  if (!chipOk && now - lastChipTry >= CHIP_RETRY_MS) {
+    lastChipTry = now;
+    chipOk = initSecureElement();
+  }
   if (bmpOk) {
     float t = bmp.readTemperature();         // degrees C
     float p = bmp.readPressure() / 100.0f;   // Pa -> hPa
@@ -356,13 +528,7 @@ void loop() {
     } else {
       lastTemp = t; lastPres = p;
       updateAlert(t);                        // local alert first: works even with no network
-      updateLeds();
-      if (WiFi.status() == WL_CONNECTED) {
-        lastPostOk = postReading(t, p);
-      } else {
-        lastPostOk = false; lastHttp = 0;
-        Serial.println("WiFi down: reading not sent");
-      }
+      publishReading(t, p);
       seq++;                                 // consumed even on failure, so the server sees the gap
     }
   } else {
