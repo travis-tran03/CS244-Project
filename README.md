@@ -13,6 +13,43 @@ BMP280 --I2C--> ESP32 --Wi-Fi, HTTP POST (HMAC-signed)--> Python server (SQLite)
 | Dashboard | `server/static/index.html` | Live value with LIVE/STALE badge and TOO HOT badge, history charts with the threshold line (5 min to 3 days), alert log (when, how long, peak), recent table, missing-message counter. |
 | Simulator | `tools/fake_device.py` | Software stand-in for the ESP32, for testing only. **Do not use it for the check.** |
 
+## Start here (no hardware needed)
+
+You need only **Python 3.9+** (no packages to install). From the repository root:
+
+```powershell
+python -m unittest discover -s tests -v      # 18 automated tests, expect "OK"
+$env:IOT_SHARED_KEY = "a-demo-key-0123456789abcdef"; $env:IOT_DASH_PASSWORD = "demo-dashboard-pw"
+python server/server.py                      # terminal 1; dashboard at http://localhost:8000/ (user: admin)
+python tools/fake_device.py --count 40 --interval 1 --threshold 23   # terminal 2; expect HTTP 200
+```
+
+Open `http://localhost:8000/`, log in as `admin` / `demo-dashboard-pw`, and you should see a LIVE badge, charts, and a
+TOO HOT episode in the alert log. (macOS/Linux: use `export IOT_SHARED_KEY=...` instead of `$env:`, and `python3`.)
+To run the real thing on an ESP32 continue with **Setup** below.
+
+## Documentation
+
+| Document | What it is for |
+|---|---|
+| [docs/adr/](docs/adr/README.md) | Architecture decision records: ten decisions with context, alternatives and consequences |
+| [docs/TEST_PLAN.md](docs/TEST_PLAN.md) | Automated, manual and hardware tests, and the 72 h soak test with its results |
+| [docs/RUNBOOK.md](docs/RUNBOOK.md) | Start/stop, symptom table, key rotation, backups, when to escalate |
+| [docs/BOM.md](docs/BOM.md) | Parts with pins, host requirements, library versions, cost at volume |
+
+## Repository layout
+
+```
+firmware/            PlatformIO project for the ESP32 (src/main.cpp, include/secrets.h.example)
+server/              server.py (standard library only) and static/index.html (dashboard)
+tools/fake_device.py Software stand-in for the board, for testing only
+tests/               Automated server tests (python -m unittest discover -s tests)
+docs/                ADRs, test plan, runbook, bill of materials, 72 h run data
+```
+
+Wiring (full parts list in [docs/BOM.md](docs/BOM.md)): BMP280 SDA GPIO21 / SCL GPIO22; OLED (SPI) CS 5, DC 16, RST 17,
+SCK 18, MOSI 23; LEDs red 2, yellow 4, green 15; buzzer 27; button 1 on GPIO32 to GND.
+
 ## Setup (once)
 
 1. Install [PlatformIO](https://platformio.org/) (VS Code extension, or `pip install platformio`) and Python 3.
@@ -119,5 +156,5 @@ Known gaps (documented honestly):
 - Replay protection is ordering-based, not time-based: a message can be delayed or dropped by an on-path attacker, but not re-sent. The server database is the replay state (deleting it re-opens a replay window for old boots).
 - No rate limiting or lockout on failed auth attempts.
 - The HMAC key is a symmetric key stored in flash (see Physical access above).
-- Not yet done: email/push alert to the user (the dashboard shows alerts, but nothing notifies a phone), persistent buffering while the server is down, a watchdog timer, the 72-hour reliability run, and logging gaps to explain them. The `seq` counter and dashboard "missing messages" figure are the first step.
+- Not done: email/push alert to the user (the dashboard shows alerts, but nothing notifies a phone), persistent buffering while the server is down, a watchdog timer, ATECC608A signing, and deep sleep. The 72-hour run is done (97.41% of readings stored, see [docs/TEST_PLAN.md](docs/TEST_PLAN.md)), but the cause of its gaps and restarts was not logged. See [docs/adr/](docs/adr/README.md) for why.
 - The USB Serial console has no authentication: anyone with the board and a cable can change the threshold.

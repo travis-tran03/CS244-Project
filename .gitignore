@@ -11,3 +11,7 @@ firmware/include/secrets.h
 __pycache__/
 *.db
 *.db-journal
+
+# Run data (kept outside the repo)
+docs/*.csv
+*.db
